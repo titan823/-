@@ -3081,47 +3081,52 @@ class MaxHeap {
         return top; }
 }
 async function lazyGreedyCompress(bodyText, candidates, replacedMap, formatOptions, profile, opts, onProgress){
-    const heap = new MaxHeap();
-    for(const c of candidates){
-        if(!c?.phrase) continue;
-        const ub = (c.phraseTokCost - 1) * c.count - (c.headerEntryCost || 0);
-        if(ub <= 0) continue;
-        heap.push({ key: ub, phrase: c.phrase, stale: true });
+  const heap = new MaxHeap();
+  for (const c of candidates) {
+    if (!c?.phrase) continue;
+    const ub = (c.phraseTokCost - 1) * c.count - (c.headerEntryCost || 0);
+    if (ub <= 0) continue;
+    heap.push({ key: ub, phrase: c.phrase });
+  }
+  const maxEntries = opts.maxEntries, maxEvals = opts.maxExactEvals;
+  const totalTokens = (map, body) => getExactTokenCount(chooseBestCompressedHeader(map, body, formatOptions, profile) + body);
+  const originalText = bodyText;
+  const startTokens = totalTokens(replacedMap, bodyText);
+  let bodyTokens = getExactTokenCount(bodyText);
+  const added = [];
+  let evals = 0, tick = 0;
+  while (heap.size > 0) {
+    if (replacedMap.size >= maxEntries || evals >= maxEvals) break;
+    const { phrase } = heap.pop();
+    if (!bodyText.includes(phrase) || hasOriginalInMap(replacedMap, phrase)) continue;
+    const alias = pickAliasForPhrase(phrase, replacedMap.size + 1, bodyText, replacedMap, profile);
+    if (!alias) continue;
+    const replacedBody = bodyText.split(phrase).join(alias);
+    const replacedTokens = getExactTokenCount(replacedBody);
+    const gain = bodyTokens - replacedTokens - getExactTokenCount(`${alias}=${phrase}\n`);
+    evals++;
+    if (gain <= 0) { _usedAbbrs.delete(alias); continue; }
+    if (gain >= heap.peekKey()) {
+      bodyText = replacedBody;
+      bodyTokens = replacedTokens;
+      replacedMap.set(alias, phrase);
+      added.push([alias, phrase]);
+    } else {
+      _usedAbbrs.delete(alias);
+      heap.push({ key: gain, phrase });
     }
-    const maxEntries = opts.maxEntries, maxEvals = opts.maxExactEvals;
-    let evals = 0, committed = 0, totalGain = 0;
-    const startTokens = getExactTokenCount(chooseBestCompressedHeader(replacedMap, bodyText, formatOptions, profile) + bodyText);
-    let tick = 0;
-    while(heap.size > 0){
-        if(replacedMap.size >= maxEntries) break;
-        if(evals >= maxEvals) break;
-        const top = heap.pop();
-        if(!top) break;
-        const phrase = top.phrase;
-        if(!bodyText.includes(phrase)) continue;
-        if(hasOriginalInMap(replacedMap, phrase)) continue;
-        const alias = pickAliasForPhrase(phrase, replacedMap.size + committed + 1, bodyText, replacedMap, profile);
-        if(!alias) continue;
-        const exact = scoreReplacementExact(bodyText, replacedMap, phrase, alias, formatOptions, profile);
-        evals++;
-        if(exact.gain <= 0){ _usedAbbrs.delete(alias); continue; }
-        if(exact.gain >= heap.peekKey()){
-            bodyText = exact.replacedBody;
-            replacedMap.set(alias, phrase);
-            rememberStableAlias(phrase, alias);
-            committed++; totalGain += exact.gain;
-        } else {
-            _usedAbbrs.delete(alias);
-            heap.push({ key: exact.gain, phrase, stale: false });
-        }
-        if((++tick % 8) === 0){
-            const pct = Math.min(99, Math.round((evals / maxEvals) * 100));
-            if(onProgress) onProgress(pct, `遅延貪欲: 評価${evals}回 / 採用${committed}語 / ↓${totalGain}tok`);
-            await new Promise(r => setTimeout(r, 0));
-        }
+    if ((++tick % 8) === 0) {
+      if (onProgress) onProgress(Math.min(99, Math.round(evals / maxEvals * 100)), `遅延貪欲: 評価${evals}回 / 採用${added.length}語`);
+      await new Promise(r => setTimeout(r, 0));
     }
-    const endTokens = getExactTokenCount(chooseBestCompressedHeader(replacedMap, bodyText, formatOptions, profile) + bodyText);
-    return { text: bodyText, committed, gain: startTokens - endTokens, evals };
+  }
+  const endTokens = totalTokens(replacedMap, bodyText);
+  if (added.length && endTokens >= startTokens) {
+    for (const [alias] of added) { replacedMap.delete(alias); _usedAbbrs.delete(alias); }
+    return { text: originalText, committed: 0, gain: 0, evals };
+  }
+  for (const [alias, phrase] of added) rememberStableAlias(phrase, alias);
+  return { text: bodyText, committed: added.length, gain: startTokens - endTokens, evals };
 }
 
 // ============================================================
@@ -4071,6 +4076,168 @@ window.addEventListener('beforeunload', () => {
 window.addEventListener('pagehide', () => {
     if (persistWorkspaceToggle.checked) { collectCurrentState(); localStorage.setItem('toolbox_settings', JSON.stringify(appSettings)); }
 });
+</script>
+<script>
+/* 文整形の複数同時適用。index.html の </body> の直前(本体の <script> より後)に
+   script タグで囲んで貼る。元の関数・要素は書き換えない。 */
+(() => {
+  // この並びがそのまま適用順。group が同じものは同時に選べない。
+  const OPS = [
+    ['decompressText', '圧縮テキストを復元'],
+    ['toHalfWidth', '英数→半角'],
+    ['toFullWidthKana', 'カナ→全角'],
+    ['toUpperCase', '大文字化', 'case'],
+    ['toLowerCase', '小文字化', 'case'],
+    ['replaceText', '文字列置換'],
+    ['reverseDialogues', 'セリフ順反転'],
+    ['mergeDialogues', '同一キャラのセリフ結合'],
+    ['extractBrackets', 'カッコ抽出'],
+    ['removeEmptyLines', '空行を削除'],
+    ['trimSpace', '空白を削除'],
+    ['breaksToSpace', '改行を空白に', 'break'],
+    ['removeBreaks', '改行を削除', 'break'],
+    ['toUmaAbbr', 'ウマ娘略称化'],
+    ['manualCompress', '辞書を使って圧縮'],
+  ];
+  const STORE = 'toolbox_multi_format';
+  const BRACKETS = /(「[\s\S]*?」|『[\s\S]*?』|（[\s\S]*?）|\([\s\S]*?\)|【[\s\S]*?】|《[\s\S]*?》|〈[\s\S]*?〉|［[\s\S]*?］|\[[\s\S]*?\]|｛[\s\S]*?｝|\{[\s\S]*?\})/g;
+
+  const picker = document.getElementById('actionPicker');
+  const runSingle = document.getElementById('runSelectedActionBtn');
+  const replaceBox = document.getElementById('replaceFields');
+  const dictBox = document.getElementById('dictFields');
+
+  const panel = document.createElement('div');
+  panel.id = 'multiFormatPanel';
+  panel.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:6px;margin:6px 0;';
+  const boxes = new Map();
+  for (const [id, label] of OPS) {
+    const row = document.createElement('label');
+    row.style.cssText = 'display:flex;align-items:center;gap:6px;font-size:13px;';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = id;
+    row.append(box, label);
+    panel.append(row);
+    boxes.set(id, box);
+  }
+  const runBtn = document.createElement('button');
+  runBtn.type = 'button';
+  runBtn.className = 'primary-btn';
+  runBtn.textContent = 'チェックした処理をまとめて実行';
+  const keywordBtn = document.createElement('button');
+  keywordBtn.type = 'button';
+  keywordBtn.className = 'secondary-btn';
+  keywordBtn.textContent = '頻出ワードを抽出';
+  keywordBtn.onclick = () => document.getElementById('extractKeywordsBtn').click();
+
+  picker.style.display = 'none';
+  runSingle.style.display = 'none';
+  picker.before(panel);
+  runSingle.after(runBtn, keywordBtn);
+
+  const selected = () => OPS.map(o => o[0]).filter(id => boxes.get(id).checked);
+  const refresh = () => {
+    replaceBox.classList.toggle('hidden', !boxes.get('replaceText').checked);
+    dictBox.classList.toggle('hidden', !boxes.get('manualCompress').checked);
+    runBtn.disabled = selected().length === 0;
+  };
+
+  try {
+    for (const id of JSON.parse(localStorage.getItem(STORE) || '[]')) {
+      if (boxes.has(id)) boxes.get(id).checked = true;
+    }
+  } catch (e) { /* 壊れた保存値は無視する */ }
+
+  panel.addEventListener('change', e => {
+    const group = OPS.find(o => o[0] === e.target.value)[2];
+    if (group && e.target.checked) {
+      for (const [id, , g] of OPS) if (g === group && id !== e.target.value) boxes.get(id).checked = false;
+    }
+    localStorage.setItem(STORE, JSON.stringify(selected()));
+    refresh();
+  });
+  refresh();
+
+  function readDict() {
+    const dict = {};
+    for (const line of dictArea.value.split('\n')) {
+      const p = line.split('=');
+      if (p.length === 2 && p[0].trim() && p[1].trim()) dict[p[0].trim()] = p[1].trim();
+    }
+    return dict;
+  }
+
+  runBtn.addEventListener('click', () => {
+    syncCombinedInput();
+    const input = inputEl.value;
+    const ops = selected();
+    const on = id => ops.includes(id);
+    if (!input) return showToast('入力テキストがありません');
+    if (on('replaceText') && !replaceSourceEl.value) return showToast('検索文字列を入力してください');
+    const dict = on('manualCompress') ? readDict() : {};
+    if (on('manualCompress') && !Object.keys(dict).length) return showToast('圧縮用辞書が空です');
+
+    // 既存の対応表は本文と分けておき、整形で壊れないようにする。
+    let { replacedMap: map, bodyText: text } = extractExistingMappings(input);
+    const hadMap = map.size > 0;
+    if (hadMap && !on('decompressText') && (on('toUpperCase') || on('toLowerCase') || on('replaceText'))) {
+      return showToast('略称が壊れるため「圧縮テキストを復元」も選んでください');
+    }
+    resetHighlightMode();
+    const skipped = [];
+
+    for (const id of ops) {
+      switch (id) {
+        case 'decompressText':
+          if (hadMap) { text = decompressText(input).text; map = new Map(); }
+          else skipped.push('復元');
+          break;
+        case 'toHalfWidth': text = text.replace(/[Ａ-Ｚａ-ｚ０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0)); break;
+        case 'toFullWidthKana': text = text.replace(kanaRegex, m => kanaMap[m]); break;
+        case 'toUpperCase': text = text.toUpperCase(); break;
+        case 'toLowerCase': text = text.toLowerCase(); break;
+        case 'replaceText': text = text.split(replaceSourceEl.value).join(replaceTargetEl.value); break;
+        case 'reverseDialogues': {
+          const re = /「[\s\S]*?」/g;
+          const found = text.match(re);
+          if (found && found.length > 1) { found.reverse(); let i = 0; text = text.replace(re, () => found[i++]); }
+          else skipped.push('セリフ順反転');
+          break;
+        }
+        case 'mergeDialogues': text = mergeConsecutiveDialogues(text).text; break;
+        case 'extractBrackets': {
+          const found = text.match(BRACKETS);
+          if (found) text = found.join('\n'); else skipped.push('カッコ抽出');
+          break;
+        }
+        case 'removeEmptyLines': text = text.replace(/^\s*[\r\n]/gm, ''); break;
+        case 'trimSpace': text = text.replace(/[ 　\t]+/g, ''); break;
+        case 'breaksToSpace': text = text.replace(/[\r\n]+/g, ' ').trim(); break;
+        case 'removeBreaks': text = text.replace(/[\r\n]+/g, ''); break;
+        case 'toUmaAbbr':
+          text = text.replace(umaRegex, m => {
+            const abbr = umaMap[m];
+            if (!map.has(abbr) || m.length > map.get(abbr).length) map.set(abbr, m);
+            return abbr;
+          });
+          break;
+        case 'manualCompress':
+          text = text.replace(buildDictRegex(dict), m => { map.set(dict[m], m); return dict[m]; });
+          break;
+      }
+    }
+
+    if (map.size) {
+      const forceStrictHeader = !!autoCompressForceStrictHeaderInput?.checked;
+      text = chooseBestCompressedHeader(map, text, { forceStrictHeader }, null) + text;
+    }
+    outputEl.value = text;
+    updateCounts();
+    saveWorkspaceDebounced();
+    showToast(skipped.length ? `実行しました(対象なし: ${skipped.join('、')})` : `${ops.length}件の処理を適用しました`);
+  });
+})();
 </script>
 </body>
 </html>
