@@ -1996,7 +1996,7 @@ function countTokensLocal(t,p){
     const e=localTokenizers[p];
     if(!e||e.status!=='ready'||!e.encoder)return null;
     try{
-        if(e._type==='hf-transformers'){return e.encoder.encode(t,null,{add_special_tokens:false}).length;}
+        if(e._type==='hf-transformers'){return e.encoder.encode(t,{add_special_tokens:false}).length;}
         else{
             if(typeof e.encoder.count==='function') return e.encoder.count(t);
             if(typeof e.encoder.encode==='function') return Array.from(e.encoder.encode(t)).length;
@@ -2011,7 +2011,7 @@ function encodeToTokenIds(text, provider) {
     if (!e || e.status !== 'ready' || !e.encoder) return null;
     try {
         if (e._type === 'hf-transformers') {
-            const ids = e.encoder.encode(text, null, { add_special_tokens: false });
+            const ids = e.encoder.encode(text, { add_special_tokens: false });
             return Array.from(ids);
         } else {
             if (typeof e.encoder.encode === 'function') {
@@ -2454,7 +2454,7 @@ function isSafeAnalysisPiece(text){
     if(!text) return false;
     if(text.trim().length<2) return false;
     if(text.trim()!==text) return false;
-    if(/^[\W_]+$/u.test(text)) return false;
+    if(/^[^\p{L}\p{N}]+$/u.test(text) || /[\r\n]/.test(text)) return false;
     return true;
 }
 function generateAliasCandidates(prefixes, probeLimit=2500){
@@ -4237,6 +4237,164 @@ window.addEventListener('pagehide', () => {
     saveWorkspaceDebounced();
     showToast(skipped.length ? `実行しました(対象なし: ${skipped.join('、')})` : `${ops.length}件の処理を適用しました`);
   });
+})();
+</script>
+<script>
+/* 「完全自動で圧縮する」を、整形処理まで含めた一本の工程に差し替える。
+   採用基準: (1) トークンが実際に減る (2) 略号は復元すると元の文に完全一致する。
+   意味が変わる処理(大文字/小文字化・セリフ順反転・カッコ抽出・改行の削除/空白化)は自動では行わない。 */
+(() => {
+  const oldBtn = document.getElementById('autoCompressBtn');
+  const btn = oldBtn.cloneNode(true); // 元のクリック処理を外す
+  oldBtn.replaceWith(btn);
+
+  const report = document.createElement('div');
+  report.id = 'autoPipelineReport';
+  report.style.cssText = 'font-size:11px;color:var(--text-secondary);white-space:pre-wrap;margin-bottom:8px;';
+  btn.after(report);
+
+  const JA = 'ぁ-んァ-ヶー一-龠々〆、。！？…';
+  const JA_GAP = new RegExp(`(?<=[${JA}」』）])[ 　\\t]+(?=[${JA}「『（])`, 'g');
+
+  const header = (map, fmt) => buildCompressedHeader(map, fmt);
+  const cost = (body, map, fmt) => getExactTokenCount(header(map, fmt) + body);
+  // 実際の復元関数で、出力から置換前の本文に戻るかを確かめる。
+  const restores = (body, map, base) => !map.size || decompressText(header(map, {}) + body).text === base;
+
+  // 置換は1件ずつ。復元できて得になるものだけを残す。
+  function applyPairs(base, pairs) {
+    let body = base;
+    const map = new Map();
+    for (const [alias, phrase] of pairs) {
+      if (!alias || !phrase || /[\r\n]/.test(phrase) || phrase !== phrase.trim()) continue;
+      if (map.has(alias) || body.includes(alias) || !body.includes(phrase)) continue;
+      const next = body.split(phrase).join(alias);
+      const gain = getExactTokenCount(body) - getExactTokenCount(next) - getExactTokenCount(`${alias}=${phrase}\n`);
+      if (gain <= 0) continue;
+      map.set(alias, phrase);
+      if (restores(next, map, base)) body = next; else map.delete(alias);
+    }
+    return { body, map };
+  }
+
+  async function run() {
+    syncCombinedInput();
+    const input = inputEl.value;
+    if (!input) return showToast('入力テキストがありません');
+    resetHighlightMode();
+    btn.disabled = true;
+    report.textContent = '';
+    const log = [];
+    try {
+      showCompressProgress(3, 'トークナイザー準備中...');
+      await initLocalTokenizer();
+      const provider = appSettings.tokenCalcProvider || 'openai';
+      const exact = countTokensLocal('確認', provider) !== null;
+      const before = getExactTokenCount(input);
+
+      // 1. 圧縮済みの入力は、いったん戻してから全体で選び直す。
+      let text = input;
+      const compressed = /^<system>\n[\s\S]*?\n<\/system>\n/.exec(input.replace(/\r\n/g, '\n'));
+      if (extractExistingMappings(input).replacedMap.size) {
+        text = decompressText(input).text;
+        log.push('✓ 既存の略号を復元して再圧縮');
+      }
+      const original = text;
+
+      // 2. 整形。1工程ずつ試し、減るものだけ採用。
+      // 前回の記号化・結合は本文に残っているので、その説明行も引き継ぐ。
+      const fmt = {
+        mergedDialogues: !!compressed?.[0].includes('may have been merged'),
+        replacedBrackets: !!compressed?.[0].includes('NAME>dialogue'),
+      };
+      const step = (name, fn, flag) => {
+        const next = fn(text);
+        if (next === text) return;
+        const nextFmt = flag ? { ...fmt, [flag]: true } : fmt;
+        const saved = cost(text, new Map(), fmt) - cost(next, new Map(), nextFmt);
+        if (saved > 0) { text = next; Object.assign(fmt, nextFmt); log.push(`✓ ${name} (-${saved})`); }
+        else log.push(`– ${name}: 減らないので見送り`);
+      };
+      showCompressProgress(10, '整形...');
+      if (replaceSourceEl.value) {
+        const next = text.split(replaceSourceEl.value).join(replaceTargetEl.value);
+        if (next !== text) { text = next; log.push('✓ 文字列置換 (入力欄の指定どおり)'); }
+      }
+      step('英数→半角', t => t.replace(/[Ａ-Ｚａ-ｚ０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0)));
+      step('カナ→全角', t => t.replace(kanaRegex, m => kanaMap[m]));
+      step('空行・余分な空白を削除', trimWhitespaceForCompression);
+      step('日本語の間の空白を削除', t => t.replace(JA_GAP, ''));
+      step('同一キャラのセリフ結合', t => mergeConsecutiveDialogues(t).text, 'mergedDialogues');
+      step('カッコを軽い記号に', t => replaceBracketsLightweight(t).text, 'replacedBrackets');
+
+      // 3. 置換候補。指定辞書 → ウマ娘略称 → 自動抽出の順。
+      showCompressProgress(30, '辞書を適用...');
+      const base = text;
+      const pairs = [];
+      for (const line of dictArea.value.split('\n')) {
+        const p = line.split('=');
+        if (p.length === 2) pairs.push([p[1].trim(), p[0].trim()]);
+      }
+      // ウマ娘略称は、長い固有名が本文にある場合だけ(「日本」等を無関係な文で略さない)。
+      const isUma = Object.keys(umaNameOnlyMap).some(n => n.length >= 6 && base.includes(n));
+      (isUma ? Object.entries(umaNameOnlyMap) : [])
+        .sort((a, b) => b[0].length - a[0].length)
+        .forEach(([name, alias]) => pairs.push([alias, name]));
+      const fixed = applyPairs(base, pairs);
+      if (fixed.map.size) log.push(`✓ 辞書・ウマ娘略称 ${fixed.map.size}語`);
+
+      showCompressProgress(45, '繰り返し語を探索...');
+      _usedAbbrs.clear();
+      for (const alias of fixed.map.keys()) _usedAbbrs.add(alias);
+      const num = (el, d) => parseInt(el.value, 10) || d;
+      const limit = getMapEntryLimit();
+      const candidates = findCompressionCandidatesTokenAware(
+        fixed.body, num(autoCompressMinLenInput, 3), num(autoCompressMinCountInput, 2),
+        num(autoCompressCandidatePoolInput, 400), autoCompressExcludeAlnumInput.checked
+      ).filter(c => !/[\r\n]/.test(c.phrase) && ![...fixed.map.keys()].some(a => c.phrase.includes(a)));
+      const map = new Map(fixed.map);
+      const mined = await lazyGreedyCompress(fixed.body, candidates, map, { ...fmt, forceStrictHeader: true }, null,
+        { maxEntries: limit, maxExactEvals: num(autoCompressMaxExactEvalsInput, 600) },
+        (pct, detail) => showCompressProgress(45 + Math.round(pct * 0.45), detail));
+
+      // 4. 復元検査。崩れる場合は1件ずつ積み直す。
+      showCompressProgress(92, '復元を検査...');
+      let body = mined.text, finalMap = map;
+      if (!restores(body, finalMap, base)) {
+        ({ body, map: finalMap } = applyPairs(base, [...map]));
+        log.push(`✓ 復元できない略号を除外 (${map.size - finalMap.size}語)`);
+      }
+      const dp = tryOptimalParse(base, finalMap, body, { ...fmt, forceStrictHeader: true }, null);
+      if (dp && restores(dp.text, dp.replacedMap, base)) { body = dp.text; finalMap = dp.replacedMap; }
+      if (finalMap.size > fixed.map.size) log.push(`✓ 繰り返し語の置換 (計${finalMap.size}語)`);
+
+      // 5. 置換が対応表の固定費に見合わなければ外し、全体で得にならなければ原文を返す。
+      if (finalMap.size && cost(body, finalMap, fmt) >= cost(base, new Map(), fmt)) {
+        body = base; finalMap = new Map();
+        log.push('– 略号: 対応表の分を引くと得にならないので見送り');
+      }
+      let output = header(finalMap, fmt) + body;
+      let after = getExactTokenCount(output);
+      // 得にならなければ、入力(圧縮済みならそのまま)を返す。
+      if (after >= before) { output = input; after = before; log.push('– これ以上減らないので入力のまま'); }
+
+      outputEl.value = output;
+      updateCounts();
+      saveWorkspaceDebounced();
+      const saved = before - after;
+      const pct = before ? (saved / before * 100).toFixed(1) : '0';
+      log.push(`${before} → ${after} トークン (${exact ? '実測' : '概算'})`);
+      report.textContent = log.join('\n');
+      showToast(saved > 0 ? `${saved}トークン節約 (${pct}%↓)` : '減らせる箇所がありませんでした');
+    } catch (err) {
+      console.error('Auto pipeline error:', err);
+      showToast('圧縮中にエラー: ' + (err.message || err));
+    } finally {
+      hideCompressProgress();
+      btn.disabled = false;
+    }
+  }
+  btn.addEventListener('click', run);
 })();
 </script>
 </body>
