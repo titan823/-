@@ -4242,7 +4242,7 @@ window.addEventListener('pagehide', () => {
 <script>
 /* 「完全自動で圧縮する」を、整形処理まで含めた一本の工程に差し替える。
    採用基準: (1) トークンが実際に減る (2) 略号は復元すると元の文に完全一致する。
-   意味が変わる処理(大文字/小文字化・セリフ順反転・カッコ抽出・改行の削除/空白化)は自動では行わない。 */
+   「その他の処理」はすべて工程に含め、どれも同じ基準で採否を決める。 */
 (() => {
   const oldBtn = document.getElementById('autoCompressBtn');
   const btn = oldBtn.cloneNode(true); // 元のクリック処理を外す
@@ -4253,9 +4253,7 @@ window.addEventListener('pagehide', () => {
   report.style.cssText = 'font-size:11px;color:var(--text-secondary);white-space:pre-wrap;margin-bottom:8px;';
   btn.after(report);
 
-  const JA = 'ぁ-んァ-ヶー一-龠々〆、。！？…';
-  const JA_GAP = new RegExp(`(?<=[${JA}」』）])[ 　\\t]+(?=[${JA}「『（])`, 'g');
-
+  const BRACKETS = /(「[\s\S]*?」|『[\s\S]*?』|（[\s\S]*?）|\([\s\S]*?\)|【[\s\S]*?】|《[\s\S]*?》|〈[\s\S]*?〉|［[\s\S]*?］|\[[\s\S]*?\]|｛[\s\S]*?｝|\{[\s\S]*?\})/g;
   const header = (map, fmt) => buildCompressedHeader(map, fmt);
   const cost = (body, map, fmt) => getExactTokenCount(header(map, fmt) + body);
   // 実際の復元関数で、出力から置換前の本文に戻るかを確かめる。
@@ -4320,12 +4318,29 @@ window.addEventListener('pagehide', () => {
         const next = text.split(replaceSourceEl.value).join(replaceTargetEl.value);
         if (next !== text) { text = next; log.push('✓ 文字列置換 (入力欄の指定どおり)'); }
       }
+      // 同じ目的の処理が複数ある場合は、短くなる方を使う。
+      const best = (variants, flag) => {
+        const [name, fn] = variants.map(v => [v, getExactTokenCount(v[1](text))]).sort((a, b) => a[1] - b[1])[0][0];
+        step(name, fn, flag);
+      };
       step('英数→半角', t => t.replace(/[Ａ-Ｚａ-ｚ０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0)));
       step('カナ→全角', t => t.replace(kanaRegex, m => kanaMap[m]));
-      step('空行・余分な空白を削除', trimWhitespaceForCompression);
-      step('日本語の間の空白を削除', t => t.replace(JA_GAP, ''));
+      best([['大文字化', t => t.toUpperCase()], ['小文字化', t => t.toLowerCase()]]);
+      step('セリフ順反転', t => {
+        const re = /「[\s\S]*?」/g;
+        const found = t.match(re);
+        if (!found || found.length < 2) return t;
+        found.reverse();
+        let i = 0;
+        return t.replace(re, () => found[i++]);
+      });
       step('同一キャラのセリフ結合', t => mergeConsecutiveDialogues(t).text, 'mergedDialogues');
+      step('カッコ抽出', t => t.match(BRACKETS)?.join('\n') ?? t);
+      step('空行・余分な空白を削除', trimWhitespaceForCompression);
+      step('空白を削除', t => t.replace(/[ 　\t]+/g, ''));
       step('カッコを軽い記号に', t => replaceBracketsLightweight(t).text, 'replacedBrackets');
+      // 行単位の処理が終わってから改行を詰める。
+      best([['改行を削除', t => t.replace(/[\r\n]+/g, '')], ['改行を空白に', t => t.replace(/[\r\n]+/g, ' ').trim()]]);
 
       // 3. 置換候補。指定辞書 → ウマ娘略称 → 自動抽出の順。
       showCompressProgress(30, '辞書を適用...');
@@ -4335,9 +4350,7 @@ window.addEventListener('pagehide', () => {
         const p = line.split('=');
         if (p.length === 2) pairs.push([p[1].trim(), p[0].trim()]);
       }
-      // ウマ娘略称は、長い固有名が本文にある場合だけ(「日本」等を無関係な文で略さない)。
-      const isUma = Object.keys(umaNameOnlyMap).some(n => n.length >= 6 && base.includes(n));
-      (isUma ? Object.entries(umaNameOnlyMap) : [])
+      Object.entries(umaNameOnlyMap)
         .sort((a, b) => b[0].length - a[0].length)
         .forEach(([name, alias]) => pairs.push([alias, name]));
       const fixed = applyPairs(base, pairs);
@@ -4395,6 +4408,18 @@ window.addEventListener('pagehide', () => {
     }
   }
   btn.addEventListener('click', run);
+
+  // 「その他の処理」を開閉式にする(開閉状態は保存)。
+  const card = document.getElementById('actionPicker').closest('.operation-card');
+  const fold = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = 'その他の処理';
+  summary.style.cssText = 'cursor:pointer;font-weight:bold;';
+  card.querySelector('.section-header')?.remove();
+  fold.append(summary, ...card.childNodes);
+  card.append(fold);
+  fold.open = localStorage.getItem('toolbox_other_open') === '1';
+  fold.addEventListener('toggle', () => localStorage.setItem('toolbox_other_open', fold.open ? '1' : '0'));
 })();
 </script>
 </body>
