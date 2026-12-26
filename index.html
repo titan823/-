@@ -4242,7 +4242,7 @@ window.addEventListener('pagehide', () => {
 <script>
 /* 「完全自動で圧縮する」を、整形処理まで含めた一本の工程に差し替える。
    採用基準: (1) トークンが実際に減る (2) 略号は復元すると元の文に完全一致する。
-   「その他の処理」はすべて工程に含め、どれも同じ基準で採否を決める。 */
+   「その他の処理」は工程に含める。ただしカッコ抽出(本文を捨てる)とセリフ順反転(順番が変わる)は含めない(利用者の決定)。 */
 (() => {
   const oldBtn = document.getElementById('autoCompressBtn');
   const btn = oldBtn.cloneNode(true); // 元のクリック処理を外す
@@ -4253,7 +4253,6 @@ window.addEventListener('pagehide', () => {
   report.style.cssText = 'font-size:11px;color:var(--text-secondary);white-space:pre-wrap;margin-bottom:8px;';
   btn.after(report);
 
-  const BRACKETS = /(「[\s\S]*?」|『[\s\S]*?』|（[\s\S]*?）|\([\s\S]*?\)|【[\s\S]*?】|《[\s\S]*?》|〈[\s\S]*?〉|［[\s\S]*?］|\[[\s\S]*?\]|｛[\s\S]*?｝|\{[\s\S]*?\})/g;
   const header = (map, fmt) => buildCompressedHeader(map, fmt);
   const cost = (body, map, fmt) => getExactTokenCount(header(map, fmt) + body);
   // 実際の復元関数で、出力から置換前の本文に戻るかを確かめる。
@@ -4326,16 +4325,7 @@ window.addEventListener('pagehide', () => {
       step('英数→半角', t => t.replace(/[Ａ-Ｚａ-ｚ０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0)));
       step('カナ→全角', t => t.replace(kanaRegex, m => kanaMap[m]));
       best([['大文字化', t => t.toUpperCase()], ['小文字化', t => t.toLowerCase()]]);
-      step('セリフ順反転', t => {
-        const re = /「[\s\S]*?」/g;
-        const found = t.match(re);
-        if (!found || found.length < 2) return t;
-        found.reverse();
-        let i = 0;
-        return t.replace(re, () => found[i++]);
-      });
       step('同一キャラのセリフ結合', t => mergeConsecutiveDialogues(t).text, 'mergedDialogues');
-      step('カッコ抽出', t => t.match(BRACKETS)?.join('\n') ?? t);
       step('空行・余分な空白を削除', trimWhitespaceForCompression);
       step('空白を削除', t => t.replace(/[ 　\t]+/g, ''));
       step('カッコを軽い記号に', t => replaceBracketsLightweight(t).text, 'replacedBrackets');
